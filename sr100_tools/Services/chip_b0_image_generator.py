@@ -360,6 +360,36 @@ def b0_generate_npu_c_image(bin_file_name, fw_type, host_type, offset_length):
         if 'flash' in host_type:
             image_gen_config.log_file.info(f' Run Time for Flash Image NPU_C = {round(execution_time, 2)} seconds')
 
+def group_m55_sections(sections, alignment):
+    """Combine sections whose aligned load ranges overlap."""
+    blocks = []
+    names = set()
+    previous_end = 0
+    for name, address, data in sections:
+        if name in names:
+            raise ValueError(f'Duplicate M55 section name: {name}')
+        if address < previous_end:
+            raise ValueError(f'Overlapping or out-of-order M55 section: {name}')
+        if not data:
+            raise ValueError(f'Empty M55 section: {name}')
+        names.add(name)
+        previous_end = address + len(data)
+        start = address - address % alignment
+        end = ((previous_end + alignment - 1) // alignment) * alignment
+
+        if blocks and start < blocks[-1][1] + len(blocks[-1][2]):
+            block_name, block_address, block_data = blocks[-1]
+            block_data.extend(b'\x00' * max(0, end - block_address - len(block_data)))
+        else:
+            block_name, block_address = name, start
+            block_data = bytearray(end - start)
+            blocks.append((block_name, block_address, block_data))
+        offset = address - block_address
+        block_data[offset:offset + len(data)] = data
+
+    return blocks
+
+
 def b0_generate_fw_images(elf_file_name, fw_type, host_type, m55_length):
     counter = 0
     im_addr = 0
@@ -410,6 +440,31 @@ def b0_generate_fw_images(elf_file_name, fw_type, host_type, m55_length):
                 return
 
             section_infos = get_sections(elf_file_name)
+            grouped_sections = None
+            if image_gen_config.m55_aligned_blocks and 'm55' in fw_type and any(
+                size and address % image_gen_config.VALUE_32
+                for _, address, size in section_infos
+            ):
+                section_data_list = []
+                for section_name, section_address, section_size in section_infos:
+                    if not section_size:
+                        continue
+                    section_data = objcopy_load_segment(section_name, elf_file_name)
+                    if len(section_data) != section_size:
+                        raise ValueError(
+                            f'M55 section {section_name} has {len(section_data)} bytes, '
+                            f'expected {section_size}; duplicate section names are not supported'
+                        )
+                    section_data_list.append((section_name, section_address, section_data))
+                blocks = group_m55_sections(section_data_list, image_gen_config.VALUE_32)
+                if len(blocks) == 1 and len(section_data_list) > 1 and image_gen_config.last_image == 'm55':
+                    raise ValueError('Cannot combine all M55 sections into one load command when M55 is the last image')
+                message = f' Grouped {len(section_data_list)} M55 sections into {len(blocks)} aligned load blocks'
+                print(message)
+                image_gen_config.log_file.info(message)
+                grouped_sections = {name: data for name, _, data in blocks}
+                section_infos = [(name, address, len(data)) for name, address, data in blocks]
+
             # file name with extension
             file_name = os.path.basename(elf_file_name)
             # Open binary file to be loaded via host
@@ -456,7 +511,9 @@ def b0_generate_fw_images(elf_file_name, fw_type, host_type, m55_length):
                     continue
                 image_gen_config.log_file.info(f' Image M55 section name = {section_name}, section address = {(hex)(section_address)}, section size = {(hex)(section_size)} bytes')
                 print(f' Image M55 section name = {section_name}, section address = {(hex)(section_address)}, section size = {(hex)(section_size)} bytes')
-                if (previous_section_name != section_name):
+                if grouped_sections is not None:
+                    section_data = grouped_sections[section_name]
+                elif (previous_section_name != section_name):
                     section_data = objcopy_load_segment(section_name, elf_file_name)
                 else:
                     print("WARNING: Duplicate section name !!!", section_name)
