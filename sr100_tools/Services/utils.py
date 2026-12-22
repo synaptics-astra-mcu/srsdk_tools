@@ -239,24 +239,32 @@ def convert_axf_elf(input_file):
     output_file_bin = os.path.join(image_gen_config.BIN_OUTPUT_FOLDER_PATH, (os.path.basename(input_file)).split('.')[0] + ".bin")
     try:
         if os.path.isfile(input_file):
-            sections_infos = []
-            sections_infos = get_sections(input_file)
-            previous_section = None
-            with open(output_file_bin, "ab") as file:
-                for sections in sections_infos:
-                    section_name, section_address, section_size = sections
-                    if (int)(section_size) == 0:
-                        continue
-                    image_gen_config.log_file.info(f'APBL AXF section name = {section_name}, address = {hex(section_address)}, section_size = {hex(section_size)} bytes')
-                    if previous_section != section_name:
-                        section_data = objcopy_load_segment(section_name, input_file)
-                    else:
+            if image_gen_config.mcuboot and image_gen_config.m55_aligned_blocks:
+                subprocess.check_call([
+                    "arm-none-eabi-objcopy", "--gap-fill", "0xFF",
+                    "-O", "binary", input_file, output_file_bin,
+                ])
+                with open(output_file_bin, "ab") as file:
+                    file.write(bytes(-file.tell() % image_gen_config.VALUE_32))
+            else:
+                sections_infos = []
+                sections_infos = get_sections(input_file)
+                previous_section = None
+                with open(output_file_bin, "ab") as file:
+                    for sections in sections_infos:
+                        section_name, section_address, section_size = sections
+                        if (int)(section_size) == 0:
+                            continue
+                        image_gen_config.log_file.info(f'APBL AXF section name = {section_name}, address = {hex(section_address)}, section_size = {hex(section_size)} bytes')
+                        if previous_section != section_name:
+                            section_data = objcopy_load_segment(section_name, input_file)
+                        else:
+                            previous_section = section_name
+                            continue
                         previous_section = section_name
-                        continue
-                    previous_section = section_name
-                    while len(section_data) % image_gen_config.VALUE_32 != 0:
-                        section_data = section_data + b"\x00"
-                    file.write(section_data)
+                        while len(section_data) % image_gen_config.VALUE_32 != 0:
+                            section_data = section_data + b"\x00"
+                        file.write(section_data)
             end_time = time.time()
             execution_time = end_time - start_time
             image_gen_config.total_run_time +=  execution_time
